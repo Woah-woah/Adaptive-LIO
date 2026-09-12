@@ -6,6 +6,8 @@
 #include <pcl/common/io.h>
 #include <pcl/filters/passthrough.h>
 #include <ceres/ceres.h>
+#include <pcl/io/pcd_io.h>
+#include <filesystem>
 // #include <ceres/local_parameterization.h>
 #include <ceres/manifold.h>
 #include <ceres/rotation.h>
@@ -213,6 +215,54 @@ namespace zjloc
                     rpy_rad = Vec3FromYaml(aux_node["extrinsic_rpy"], Eigen::Vector3d::Zero());
                }
                R_main_aux_ = RpyToMatrixRad(rpy_rad.x(), rpy_rad.y(), rpy_rad.z());
+          }
+          // livox雷达标定pcd导出模块的一些参数
+          if (yaml["calibration_export"])
+          {
+               auto export_node = yaml["calibration_export"];
+               if (export_node["enable"])
+               {
+                    calibration_export_enable_ = export_node["enable"].as<bool>();
+               }
+               if (export_node["output_dir"])
+               {
+                    calibration_export_dir_ = export_node["output_dir"].as<std::string>();
+               }
+               if (export_node["start_index"])
+               {
+                    calibration_export_index_ = export_node["start_index"].as<int>();
+               }
+               if (calibration_export_enable_)
+               {
+                    if(calibration_export_dir_.empty()){
+                         std::cout << "calibration_export enabled but output_dir is empty" << std::endl;
+                         calibration_export_enable_ = false;
+                    } else {
+                         try
+                         {
+                              std::filesystem::create_directories(
+                                   std::filesystem::path(calibration_export_dir_) / "Base_LiDAR_Frames");
+                              std::filesystem::create_directories(
+                                   std::filesystem::path(calibration_export_dir_) / "Target_LiDAR_Frames");
+                              std::cout
+                              << "Livox calibration PCD export enabled: "
+                              << calibration_export_dir_
+                              << ", start_index="
+                              << calibration_export_index_ << std::endl;
+
+
+                         }
+                         catch(const std::exception& e)
+                         {
+                              std::cout
+                              << "failed to create calibration export directories: "
+                              << e.what() << std::endl;
+
+                              calibration_export_enable_ = false;
+                         }
+
+                    }
+               }
           }
           // lidar和IMU外参
           std::vector<double> ext_t = yaml["mapping"]["extrinsic_T"].as<std::vector<double>>();
@@ -524,6 +574,11 @@ namespace zjloc
                                          { poseEstimation(p_frame, p_frame_aux_publish_only); },
                                          "poseEstimate");
 
+          if (calibration_export_enable_ && p_frame != nullptr && p_frame_aux_publish_only != nullptr)
+          {
+               exportCalibrationPair(p_frame, p_frame_aux_publish_only);
+          }
+
           //   观测
           SE3 pose_of_lo_ = SafeSE3(current_state->rotation, current_state->translation);
 
@@ -587,6 +642,129 @@ namespace zjloc
                p_frame_aux_publish_only->release();
                delete p_frame_aux_publish_only;
           }
+     }
+
+     // 导出 Livox automatic calibration 需要的主、副雷达 PCD
+     bool lidarodom_m::exportCalibrationPair(const cloudFrame *main_frame, const cloudFrame *aux_frame)
+     {
+          if (!calibration_export_enable_)
+          {
+               return false;
+          }
+
+          if (main_frame == nullptr || aux_frame == nullptr)
+          {
+               return false;
+          }
+
+          if (main_frame->point_surf.empty() || aux_frame->point_surf.empty())
+          {
+               return false;
+          }
+
+          pcl::PointCloud<pcl::PointXYZ> base_cloud;
+          pcl::PointCloud<pcl::PointXYZ> target_cloud;
+
+          base_cloud.points.reserve(main_frame->point_surf.size());
+          target_cloud.points.reserve(aux_frame->point_surf.size());
+
+          // 主雷达：保存 buildFrame()/Undistort() 后的 raw_point, raw_point 仍然在雷达局部坐标系，不是 world 坐标
+          for (const auto &p : main_frame->point_surf)
+          {
+               const Eigen::Vector3d &xyz = p.raw_point;
+
+               if (!std::isfinite(xyz.x()) ||
+               !std::isfinite(xyz.y()) ||
+               !std::isfinite(xyz.z()))
+               {
+                    continue;
+               }
+
+               pcl::PointXYZ point;
+               point.x = static_cast<float>(xyz.x());
+               point.y = static_cast<float>(xyz.y());
+               point.z = static_cast<float>(xyz.z());
+
+               base_cloud.points.push_back(point);
+          }
+
+          // 副雷达 同样保存去畸变后的 raw_point
+          for (const auto &p : aux_frame->point_surf)
+          {
+               const Eigen::Vector3d &xyz = p.raw_point;
+
+               if (!std::isfinite(xyz.x()) ||
+               !std::isfinite(xyz.y()) ||
+               !std::isfinite(xyz.z()))
+               {
+                    continue;
+               }
+
+               pcl::PointXYZ point;
+               point.x = static_cast<float>(xyz.x());
+               point.y = static_cast<float>(xyz.y());
+               point.z = static_cast<float>(xyz.z());
+
+               target_cloud.points.push_back(point);
+          }
+
+          if (base_cloud.empty() || target_cloud.empty())
+          {
+               return false;
+          }
+
+          base_cloud.width = static_cast<uint32_t>(base_cloud.points.size());
+          base_cloud.height = 1;
+          base_cloud.is_dense = false;
+
+          target_cloud.width = static_cast<uint32_t>(target_cloud.points.size());
+          target_cloud.height = 1;
+          target_cloud.is_dense = false;
+
+          const std::string file_name = std::to_string(calibration_export_index_) + ".pcd";
+          const std::filesystem::path base_path = std::filesystem::path(calibration_export_dir_) / "Base_LiDAR_Frames" / file_name;
+          const std::filesystem::path target_path = std::filesystem::path(calibration_export_dir_) / "Target_LiDAR_Frames" / file_name;
+
+          int base_result = -1;
+          int target_result = -1;
+
+          base_result = pcl::io::savePCDFileBinary(base_path.string(), base_cloud);
+          target_result = pcl::io::savePCDFileBinary(target_path.string(), target_cloud);
+
+          if (base_result != 0 || target_result != 0)
+          {
+               std::cout
+                    << "failed to export calibration pair "
+                    << calibration_export_index_
+                    << ", base_result=" << base_result
+                    << ", target_result=" << target_result
+                    << std::endl;
+
+               // 防止只保存成功一边，造成主副雷达编号不对应。
+               std::error_code ec;
+               std::filesystem::remove(base_path, ec);
+               std::filesystem::remove(target_path, ec);
+
+               return false;
+          }
+
+          if ((calibration_export_index_ - 100000) % 20 == 0)
+          {
+               std::cout
+                    << "export undistorted calibration pair "
+                    << calibration_export_index_
+                    << " [main_points=" << base_cloud.size()
+                    << ", aux_points=" << target_cloud.size()
+                    << ", begin=" << std::setprecision(18)
+                    << main_frame->time_frame_begin
+                    << ", end=" << main_frame->time_frame_end
+                    << "]"
+                    << std::endl;
+          }
+
+          ++calibration_export_index_;
+
+          return true;
      }
 
      void lidarodom_m::poseEstimation(cloudFrame *p_frame, cloudFrame *p_frame_aux_publish_only)
@@ -1815,7 +1993,7 @@ namespace zjloc
                          // 当前 aux 帧还有未来点，后面的 aux 帧时间只会更晚，等待下次。
                          break;
                     }
-
+                    
                     if (meas.aux_lidar_.size() < min_aux_points_)
                     {
                          meas.aux_lidar_.clear();
