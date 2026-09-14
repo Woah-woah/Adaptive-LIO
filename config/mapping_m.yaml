@@ -56,23 +56,16 @@ aux_lidar:
   min_points_per_measurement: 1000
   time_offset: 0.0       # corrected_aux_time = raw_aux_time + time_offset, seconds
   sync_margin: 0.01      # only for finding overlapping aux packets; residual points use true main window
-  # extrinsic_xyz: [0.0111216, 0.0005026, -0.0106008]       # p_main = R_main_aux * p_aux + t_main_aux
-  # extrinsic_rpy_deg: [1.3537, 0.0198, -0.3484]   # residual correction between current published topics
-  # extrinsic_xyz: [0.0076352, 0.0022965, -0.008852]
-  # extrinsic_rpy_deg: [1.387123, 0.001026, -0.359182]
-  # extrinsic_xyz: [0.0266655, 0.0550747, -0.0027122]
-  # extrinsic_rpy_deg: [2.57174, -0.16256, 1.20152]
-  # extrinsic_xyz: [0.0069082, 0.000825, -0.0099386]
-  # extrinsic_rpy_deg: [1.36834, 0.02187, -0.34306]
-  # extrinsic_xyz: [0.0103617970, -0.0148446400, -0.0108987970]
-  # extrinsic_rpy_deg: [1.7389, 0.3501, 0.8310]
-  # extrinsic_xyz: [0.0, 0.0, 0.0]
-  # extrinsic_rpy_deg: [0.0, 0.0, 0.0]
+  # extrinsic_xyz: [0.0066271000, -0.0090185000, 0.0055264500]
+  # extrinsic_rpy_deg: [1.4215114144, 0.5839107134, 0.1935150485]
+  extrinsic_xyz: [0.0, 0.0, 0.0]
+  extrinsic_rpy_deg: [0.0, 0.0, 0.0]
 
 calibration_export:
-  enable: false
-  output_dir: /home/hexinyi/Livox_automatic_calibration/data
-  start_index: 100000 # Livox automatic calibration 从 100000.pcd 开始读取
+  enable: true
+  output_directory: "/home/hexinyi/Livox_automatic_calibration/data"
+  export_official_mapping_outputs: true
+  map_voxel_size: 0.0  # H-LiDAR-Map降采样
 
 odometry:
   surf_res: 0.5
@@ -119,8 +112,8 @@ odometry:
   satu_gyro: 16 # the saturation value of IMU's angular velocity. not related to the units
 
 cloud_pub:
-  max_z_filter: 2.0 # the roof must be filtered
-  min_z_filter: -1.0 
+  max_z_filter: 100.0 # the roof must be filtered
+  min_z_filter: -100.0 
   space_down_sample: 0.01 # should not larger than 0.05
   enable_body_filter: true
   body_filter_x_min: -0.3 # 车体系盒滤波范围，可按车体前后尺寸调整

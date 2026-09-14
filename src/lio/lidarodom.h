@@ -11,6 +11,7 @@
 #include "common/map.hpp"
 
 #include <condition_variable>
+#include "lio/calibration_export.h"
 
 #include "tools/tool_color_printf.hpp"
 #include "common/timer/timer.h"
@@ -101,6 +102,7 @@ namespace zjloc
 
      class lidarodom_m
      {
+          friend struct CalibrationExportPipelineTest;
      public:
           lidarodom_m(/* args */);
           ~lidarodom_m();
@@ -111,6 +113,8 @@ namespace zjloc
           void pushData(IMUPtr imu);
 
           void run();
+          void stop();
+          void finishCalibrationExport();
 
           int getIndex() { return index_frame; }
 
@@ -137,6 +141,7 @@ namespace zjloc
 
           /// 导出 Livox automatic calibration 所需的同步双雷达 PCD
           bool exportCalibrationPair(const cloudFrame *main_frame, const cloudFrame *aux_frame);
+          pcl::Indices filterOutputIndices(const CloudPtr &cloud, const SE3 &world_from_body) const;
 
           /// 处理同步之后的IMU和雷达数据
           void ProcessMeasurements(MeasureGroup &meas);
@@ -209,8 +214,7 @@ namespace zjloc
 
           // Livox automatic calibration PCD 导出
           bool calibration_export_enable_ = false;
-          std::string calibration_export_dir_;
-          int calibration_export_index_ = 100000;
+          std::unique_ptr<CalibrationExport> calibration_export_;
 
           CloudConvertInterface *convert = nullptr;
 
@@ -252,6 +256,7 @@ namespace zjloc
           std::mutex mtx_aux_buf;
           std::mutex mtx_state;
           std::condition_variable cond;
+          bool stop_requested_ = false;
 
           state *current_state;
           std::vector<cloudFrame *> all_cloud_frame; //  cache all frame

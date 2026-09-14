@@ -1256,6 +1256,20 @@ int main(int argc, char **argv)
     executor.add_node(node);
     executor.spin();
 
+    // Stop the producer before draining publication workers or saving the map.
+    lio->stop();
+    measurement_process.join();
+    bool calibration_saved = true;
+    try
+    {
+        lio->finishCalibrationExport();
+    }
+    catch (const std::exception &e)
+    {
+        calibration_saved = false;
+        std::cerr << "Calibration export finalization failed: " << e.what() << std::endl;
+    }
+
     // Cleanup Scantext thread
     {
         std::lock_guard<std::mutex> lock(scantext_queue_mutex);
@@ -1284,5 +1298,5 @@ int main(int argc, char **argv)
     std::cout << ANSI_COLOR_GREEN_BOLD << " out done. " << ANSI_COLOR_RESET << std::endl;
 
     sleep(3);
-    return 0;
+    return calibration_saved ? 0 : 1;
 }

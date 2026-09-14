@@ -216,53 +216,20 @@ namespace zjloc
                }
                R_main_aux_ = RpyToMatrixRad(rpy_rad.x(), rpy_rad.y(), rpy_rad.z());
           }
-          // livox雷达标定pcd导出模块的一些参数
-          if (yaml["calibration_export"])
+          auto export_node = yaml["calibration_export"];
+          calibration_export_enable_ = export_node && export_node["enable"] &&
+                                       export_node["enable"].as<bool>();
+          if (calibration_export_enable_)
           {
-               auto export_node = yaml["calibration_export"];
-               if (export_node["enable"])
-               {
-                    calibration_export_enable_ = export_node["enable"].as<bool>();
-               }
-               if (export_node["output_dir"])
-               {
-                    calibration_export_dir_ = export_node["output_dir"].as<std::string>();
-               }
-               if (export_node["start_index"])
-               {
-                    calibration_export_index_ = export_node["start_index"].as<int>();
-               }
-               if (calibration_export_enable_)
-               {
-                    if(calibration_export_dir_.empty()){
-                         std::cout << "calibration_export enabled but output_dir is empty" << std::endl;
-                         calibration_export_enable_ = false;
-                    } else {
-                         try
-                         {
-                              std::filesystem::create_directories(
-                                   std::filesystem::path(calibration_export_dir_) / "Base_LiDAR_Frames");
-                              std::filesystem::create_directories(
-                                   std::filesystem::path(calibration_export_dir_) / "Target_LiDAR_Frames");
-                              std::cout
-                              << "Livox calibration PCD export enabled: "
-                              << calibration_export_dir_
-                              << ", start_index="
-                              << calibration_export_index_ << std::endl;
-
-
-                         }
-                         catch(const std::exception& e)
-                         {
-                              std::cout
-                              << "failed to create calibration export directories: "
-                              << e.what() << std::endl;
-
-                              calibration_export_enable_ = false;
-                         }
-
-                    }
-               }
+               Eigen::Matrix4d initial = Eigen::Matrix4d::Identity();
+               initial.block<3, 3>(0, 0) = R_main_aux_;
+               initial.block<3, 1>(0, 3) = t_main_aux_;
+               calibration_export_ = std::make_unique<CalibrationExport>(
+                   export_node["output_directory"].as<std::string>(),
+                   export_node["export_official_mapping_outputs"] &&
+                       export_node["export_official_mapping_outputs"].as<bool>(),
+                   export_node["map_voxel_size"] ? export_node["map_voxel_size"].as<double>() : 0.02,
+                   initial);
           }
           // lidar和IMU外参
           std::vector<double> ext_t = yaml["mapping"]["extrinsic_T"].as<std::vector<double>>();
@@ -438,6 +405,20 @@ namespace zjloc
           cond.notify_one();
      }
 
+     void lidarodom_m::stop()
+     {
+          {
+               std::lock_guard<std::mutex> lock(mtx_buf);
+               stop_requested_ = true;
+          }
+          cond.notify_all();
+     }
+
+     void lidarodom_m::finishCalibrationExport()
+     {
+          if (calibration_export_) calibration_export_->finish();
+     }
+
      void lidarodom_m::run()
      {
           while (true)
@@ -445,7 +426,8 @@ namespace zjloc
                std::vector<MeasureGroup> measurements;
                std::unique_lock<std::mutex> lk(mtx_buf);
                cond.wait(lk, [&]
-                         { return (measurements = getMeasureMents()).size() != 0; });
+                         { return stop_requested_ || (measurements = getMeasureMents()).size() != 0; });
+               if (stop_requested_) break;
                lk.unlock();
 
                for (auto &m : measurements)
@@ -574,7 +556,7 @@ namespace zjloc
                                          { poseEstimation(p_frame, p_frame_aux_publish_only); },
                                          "poseEstimate");
 
-          if (calibration_export_enable_ && p_frame != nullptr && p_frame_aux_publish_only != nullptr)
+          if (calibration_export_enable_)
           {
                exportCalibrationPair(p_frame, p_frame_aux_publish_only);
           }
@@ -644,127 +626,105 @@ namespace zjloc
           }
      }
 
-     // 导出 Livox automatic calibration 需要的主、副雷达 PCD
      bool lidarodom_m::exportCalibrationPair(const cloudFrame *main_frame, const cloudFrame *aux_frame)
      {
-          if (!calibration_export_enable_)
+          if (calibration_export_enable_ && !options_.enable_aux_bundle_fusion &&
+              (aux_frame == nullptr || aux_frame->point_surf.empty()))
           {
+               LOG_EVERY_N(WARNING, 100)
+                   << "Calibration export skipped: no synchronized auxiliary frame. "
+                   << "Check common.aux_lidar_topic, auxiliary timestamps and "
+                   << "aux_lidar.min_points_per_measurement.";
                return false;
           }
-
-          if (main_frame == nullptr || aux_frame == nullptr)
-          {
+          if (!calibration_export_enable_ || main_frame == nullptr ||
+              !std::isfinite(main_frame->time_frame_begin) ||
+              !std::isfinite(main_frame->time_frame_end) ||
+              main_frame->time_frame_end <= main_frame->time_frame_begin ||
+              imu_states_.empty() ||
+              std::abs(imu_states_.back().timestamp_ - main_frame->time_frame_end) > 1e-6 ||
+              (aux_frame && (aux_frame->time_frame_begin != main_frame->time_frame_begin ||
+                             aux_frame->time_frame_end != main_frame->time_frame_end)) ||
+              !current_state->translation.allFinite() ||
+              !current_state->rotation.coeffs().allFinite() ||
+              std::abs(current_state->rotation.norm() - 1.0) > 1e-6)
                return false;
-          }
 
-          if (main_frame->point_surf.empty() || aux_frame->point_surf.empty())
+          // transformPoint() applies R_world_imu * (TIL_ * p_main) + t_world_imu.
+          // Both synchronized clouds are referenced to the main scan end.
+          const SE3 world_from_body = SafeSE3(current_state->rotation, current_state->translation);
+          const SE3 world_from_main = world_from_body * TIL_;
+          const SE3 main_from_world = world_from_main.inverse();
+          CalibrationExport::Cloud base, target;
+          auto collect = [&](const cloudFrame *frame)
           {
-               return false;
-          }
-
-          pcl::PointCloud<pcl::PointXYZ> base_cloud;
-          pcl::PointCloud<pcl::PointXYZ> target_cloud;
-
-          base_cloud.points.reserve(main_frame->point_surf.size());
-          target_cloud.points.reserve(aux_frame->point_surf.size());
-
-          // 主雷达：保存 buildFrame()/Undistort() 后的 raw_point, raw_point 仍然在雷达局部坐标系，不是 world 坐标
-          for (const auto &p : main_frame->point_surf)
-          {
-               const Eigen::Vector3d &xyz = p.raw_point;
-
-               if (!std::isfinite(xyz.x()) ||
-               !std::isfinite(xyz.y()) ||
-               !std::isfinite(xyz.z()))
+               if (!frame) return;
+               CloudPtr world(new pcl::PointCloud<pcl::PointXYZI>);
+               CalibrationExport::Cloud local;
+               std::vector<int> lids;
+               world->reserve(frame->point_surf.size());
+               local.reserve(frame->point_surf.size());
+               lids.reserve(frame->point_surf.size());
+               std::vector<point3D> deskewed;
+               const auto *points = &frame->point_surf;
+               if (options_.motion_compensation == NONE)
                {
-                    continue;
+                    // Export still requires deskewing when the LIO disables it.
+                    deskewed = frame->point_surf;
+                    Undistort(deskewed);
+                    points = &deskewed;
                }
-
-               pcl::PointXYZ point;
-               point.x = static_cast<float>(xyz.x());
-               point.y = static_cast<float>(xyz.y());
-               point.z = static_cast<float>(xyz.z());
-
-               base_cloud.points.push_back(point);
-          }
-
-          // 副雷达 同样保存去畸变后的 raw_point
-          for (const auto &p : aux_frame->point_surf)
-          {
-               const Eigen::Vector3d &xyz = p.raw_point;
-
-               if (!std::isfinite(xyz.x()) ||
-               !std::isfinite(xyz.y()) ||
-               !std::isfinite(xyz.z()))
+               for (const auto &p : *points)
                {
-                    continue;
+                    Eigen::Vector3d main_point;
+                    Eigen::Vector3d world_point;
+                    if (options_.motion_compensation == CONSTANT_VELOCITY ||
+                        options_.motion_compensation == NONE)
+                    {
+                         main_point = p.raw_point;
+                         world_point = world_from_main * main_point;
+                    }
+                    else
+                    {
+                         // Continuous/iterative compensation stores the corrected
+                         // world point; express it in the same scan-end local frame.
+                         world_point = p.point;
+                         main_point = main_from_world * world_point;
+                    }
+                    const Eigen::Vector3d local_point = p.lid == 1
+                        ? Eigen::Vector3d(R_main_aux_.transpose() * (main_point - t_main_aux_))
+                        : main_point;
+                    if (!world_point.allFinite() || !local_point.allFinite() ||
+                        !world_point.cast<float>().allFinite() || !local_point.cast<float>().allFinite())
+                         continue;
+                    pcl::PointXYZ xyz;
+                    xyz.getVector3fMap() = local_point.cast<float>();
+                    local.push_back(xyz);
+                    pcl::PointXYZI w;
+                    w.getVector3fMap() = world_point.cast<float>();
+                    w.intensity = std::isfinite(p.intensity) ? p.intensity : 0;
+                    world->push_back(w);
+                    lids.push_back(p.lid);
                }
-
-               pcl::PointXYZ point;
-               point.x = static_cast<float>(xyz.x());
-               point.y = static_cast<float>(xyz.y());
-               point.z = static_cast<float>(xyz.z());
-
-               target_cloud.points.push_back(point);
-          }
-
-          if (base_cloud.empty() || target_cloud.empty())
+               for (int i : filterOutputIndices(world, world_from_body))
+               {
+                    if (lids[i] == 1) target.push_back(local[i]);
+                    else base.push_back(local[i]);
+               }
+          };
+          // In fusion mode the built frame retains per-point sensor IDs. Split
+          // those points here, never use the merged/downsampled ROS publication.
+          collect(main_frame);
+          collect(aux_frame);
+          if (base.empty() || target.empty())
           {
+               LOG_EVERY_N(WARNING, 100)
+                   << "Calibration export skipped: empty filtered pair [base="
+                   << base.size() << ", target=" << target.size()
+                   << "]. Check auxiliary input and cloud_pub z/body filters.";
                return false;
           }
-
-          base_cloud.width = static_cast<uint32_t>(base_cloud.points.size());
-          base_cloud.height = 1;
-          base_cloud.is_dense = false;
-
-          target_cloud.width = static_cast<uint32_t>(target_cloud.points.size());
-          target_cloud.height = 1;
-          target_cloud.is_dense = false;
-
-          const std::string file_name = std::to_string(calibration_export_index_) + ".pcd";
-          const std::filesystem::path base_path = std::filesystem::path(calibration_export_dir_) / "Base_LiDAR_Frames" / file_name;
-          const std::filesystem::path target_path = std::filesystem::path(calibration_export_dir_) / "Target_LiDAR_Frames" / file_name;
-
-          int base_result = -1;
-          int target_result = -1;
-
-          base_result = pcl::io::savePCDFileBinary(base_path.string(), base_cloud);
-          target_result = pcl::io::savePCDFileBinary(target_path.string(), target_cloud);
-
-          if (base_result != 0 || target_result != 0)
-          {
-               std::cout
-                    << "failed to export calibration pair "
-                    << calibration_export_index_
-                    << ", base_result=" << base_result
-                    << ", target_result=" << target_result
-                    << std::endl;
-
-               // 防止只保存成功一边，造成主副雷达编号不对应。
-               std::error_code ec;
-               std::filesystem::remove(base_path, ec);
-               std::filesystem::remove(target_path, ec);
-
-               return false;
-          }
-
-          if ((calibration_export_index_ - 100000) % 20 == 0)
-          {
-               std::cout
-                    << "export undistorted calibration pair "
-                    << calibration_export_index_
-                    << " [main_points=" << base_cloud.size()
-                    << ", aux_points=" << target_cloud.size()
-                    << ", begin=" << std::setprecision(18)
-                    << main_frame->time_frame_begin
-                    << ", end=" << main_frame->time_frame_end
-                    << "]"
-                    << std::endl;
-          }
-
-          ++calibration_export_index_;
-
-          return true;
+          return calibration_export_->writePair(base, target, world_from_main.matrix());
      }
 
      void lidarodom_m::poseEstimation(cloudFrame *p_frame, cloudFrame *p_frame_aux_publish_only)
@@ -1642,42 +1602,45 @@ namespace zjloc
           points_world->clear();
      }
 
+     pcl::Indices lidarodom_m::filterOutputIndices(const CloudPtr &cloud, const SE3 &world_from_body) const
+     {
+          pcl::Indices indices;
+          pcl::PassThrough<pcl::PointXYZI> pass;
+          pass.setInputCloud(cloud);
+          pass.setFilterFieldName("z");
+          pass.setFilterLimits(cloud_pub_options.min_z_filter, cloud_pub_options.max_z_filter);
+          pass.filter(indices);
+          if (cloud_pub_options.enable_body_filter && !indices.empty())
+          {
+               Eigen::Affine3f world_to_body = Eigen::Affine3f::Identity();
+               world_to_body.linear() = world_from_body.rotationMatrix().transpose().cast<float>();
+               world_to_body.translation() =
+                   (-world_from_body.rotationMatrix().transpose() * world_from_body.translation()).cast<float>();
+               pcl::CropBox<pcl::PointXYZI> crop;
+               crop.setInputCloud(cloud);
+               crop.setIndices(pcl::IndicesPtr(new pcl::Indices(indices)));
+               crop.setTransform(world_to_body);
+               crop.setMin(Eigen::Vector4f(cloud_pub_options.body_filter_x_min,
+                                         cloud_pub_options.body_filter_y_min,
+                                         cloud_pub_options.body_filter_z_min, 1.0f));
+               crop.setMax(Eigen::Vector4f(cloud_pub_options.body_filter_x_max,
+                                         cloud_pub_options.body_filter_y_max,
+                                         cloud_pub_options.body_filter_z_max, 1.0f));
+               crop.setNegative(true);
+               crop.filter(indices);
+          }
+          return indices;
+     }
+
      void lidarodom_m::publishFrameProducts(const SE3 &pose_of_lo, double stamp,
                                             const cloudFrame *p_frame_aux_publish_only)
      {
           auto filter_output_cloud = [&]()
           {
-               pcl::PassThrough<pcl::PointXYZI> pass;
-               pass.setInputCloud(points_world);
-               pass.setFilterFieldName("z");
-               pass.setFilterLimits(cloud_pub_options.min_z_filter, cloud_pub_options.max_z_filter);
-               pass.filter(*points_world);
-
-               if (cloud_pub_options.enable_body_filter)
-               {
-                    const Eigen::Matrix3d body_to_world_rot = pose_of_lo.rotationMatrix();
-                    const Eigen::Matrix3f world_to_body_rot = body_to_world_rot.transpose().cast<float>();
-                    const Eigen::Vector3f world_to_body_trans =
-                        (-body_to_world_rot.transpose() * pose_of_lo.translation()).cast<float>();
-
-                    Eigen::Affine3f world_to_body = Eigen::Affine3f::Identity();
-                    world_to_body.linear() = world_to_body_rot;
-                    world_to_body.translation() = world_to_body_trans;
-
-                    pcl::CropBox<pcl::PointXYZI> crop;
-                    crop.setInputCloud(points_world);
-                    crop.setTransform(world_to_body);
-                    crop.setMin(Eigen::Vector4f(cloud_pub_options.body_filter_x_min,
-                                                cloud_pub_options.body_filter_y_min,
-                                                cloud_pub_options.body_filter_z_min,
-                                                1.0f));
-                    crop.setMax(Eigen::Vector4f(cloud_pub_options.body_filter_x_max,
-                                                cloud_pub_options.body_filter_y_max,
-                                                cloud_pub_options.body_filter_z_max,
-                                                1.0f));
-                    crop.setNegative(true);
-                    crop.filter(*points_world);
-               }
+               const auto indices = filterOutputIndices(points_world, pose_of_lo);
+               pcl::PointCloud<pcl::PointXYZI> filtered;
+               pcl::copyPointCloud(*points_world, indices, filtered);
+               points_world->swap(filtered);
           };
 
           // Keep ScanContext on the main LIO cloud in non-fusion mode. The
