@@ -3,7 +3,86 @@
 #include <glog/logging.h>
 #include <yaml-cpp/yaml.h>
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 // #include <execution>
+
+namespace
+{
+
+    uint32_t FloatBits(float value)
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    }
+
+    size_t HashCombine(size_t seed, uint32_t value)
+    {
+        return seed ^ (std::hash<uint32_t>{}(value) + 0x9e3779b9 + (seed << 6) + (seed >> 2));
+    }
+
+    struct RawXyzKey
+    {
+        uint32_t x;
+        uint32_t y;
+        uint32_t z;
+
+        bool operator==(const RawXyzKey &other) const
+        {
+            return x == other.x && y == other.y && z == other.z;
+        }
+    };
+
+    struct RawXyzKeyHash
+    {
+        size_t operator()(const RawXyzKey &key) const
+        {
+            size_t seed = 0;
+            seed = HashCombine(seed, key.x);
+            seed = HashCombine(seed, key.y);
+            seed = HashCombine(seed, key.z);
+            return seed;
+        }
+    };
+
+    struct RawXyzTimeKey
+    {
+        RawXyzKey xyz;
+        uint32_t offset_time;
+
+        bool operator==(const RawXyzTimeKey &other) const
+        {
+            return xyz == other.xyz && offset_time == other.offset_time;
+        }
+    };
+
+    struct RawXyzTimeKeyHash
+    {
+        size_t operator()(const RawXyzTimeKey &key) const
+        {
+            return HashCombine(RawXyzKeyHash{}(key.xyz), key.offset_time);
+        }
+    };
+
+    struct RawDupInfo
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+        size_t count = 0;
+        uint32_t min_offset = std::numeric_limits<uint32_t>::max();
+        uint32_t max_offset = 0;
+        std::unordered_map<uint32_t, size_t> line_counts;
+    };
+
+}
 
 namespace zjloc
 {
@@ -68,6 +147,25 @@ namespace zjloc
         }
 
         static double tm_scale = 1e9;
+        uint32_t min_offset = msg->points[0].offset_time;
+        uint32_t max_offset = msg->points[0].offset_time;
+
+        for (int i = 1; i < plsize; ++i)
+        {
+            min_offset = std::min(min_offset, msg->points[i].offset_time);
+            max_offset = std::max(max_offset, msg->points[i].offset_time);
+        }
+
+        const uint32_t last_offset = msg->points[plsize - 1].offset_time;
+
+        std::cout << "[OFFSET] MAIN"
+                << " points=" << plsize
+                << " min=" << min_offset / 1e6 << "ms"
+                << " last=" << last_offset / 1e6 << "ms"
+                << " max=" << max_offset / 1e6 << "ms"
+                << " last/max=" 
+                << static_cast<double>(last_offset) / static_cast<double>(max_offset)
+                << std::endl;
 
         double headertime = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
         timespan_ = msg->points[plsize - 1].offset_time / tm_scale;
@@ -82,25 +180,59 @@ namespace zjloc
         for (int i = 0; i < sweep_cut_num; i++)
             v_timestamp[i] = /*msg->header.stamp.toSec() +*/ (i + 1) * delta_time; //  delta time
 
+        int nonfinite_count = 0;
+        int time_count = 0;
+        int stride_count = 0;
+        int range_count = 0;
+        int range_zero_count = 0;
+        int range_near_count = 0;
+        int range_far_count = 0;
+        int accepted_range_count = 0;
+        int tag_count = 0;
+        int accepted_count = 0;
+
         for (int i = 0; i < plsize; i++)
         {
             if (!(std::isfinite(msg->points[i].x) &&
                   std::isfinite(msg->points[i].y) &&
                   std::isfinite(msg->points[i].z)))
+            {
+                ++nonfinite_count;
                 continue;
+            }
 
             if (msg->points[i].offset_time / tm_scale > timespan_)
             {
                 std::cout << "------" << __FUNCTION__ << ", " << __LINE__ << ", error timespan:" << timespan_ << " < " << msg->points[i].offset_time << std::endl;
+                ++time_count;
                 continue;
             }
             if (i % point_filter_num_ != 0)
+            {
+                ++stride_count;
                 continue;
+            }
 
             double range = msg->points[i].x * msg->points[i].x + msg->points[i].y * msg->points[i].y +
                            msg->points[i].z * msg->points[i].z;
             if (range > 250 * 250 || range < blind * blind)
+            {
+                if (range == 0.0)
+                {
+                    ++range_zero_count;
+                }
+                else if (range < blind * blind)
+                {
+                    ++range_near_count;
+                }
+                else
+                {
+                    ++range_far_count;
+                }
+                ++range_count;
                 continue;
+            }
+            ++accepted_range_count;
 
             if (/*(msg->points[i].line < N_SCANS) &&*/ ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
             {
@@ -121,8 +253,30 @@ namespace zjloc
                 point_temp.ring = msg->points[i].line;
 
                 v_cloud[id].push_back(point_temp);
+                ++accepted_count;
+            }
+            else
+            {
+                ++tag_count;
             }
         }
+
+        std::cout << "[FILTER] MAIN"
+                  << " total=" << plsize
+                  << " nonfinite=" << nonfinite_count
+                  << " time=" << time_count
+                  << " stride=" << stride_count
+                  << " range=" << range_count
+                  << " tag=" << tag_count
+                  << " accepted=" << accepted_count
+                  << std::endl;
+        std::cout << "[RANGE] MAIN"
+                  << " total=" << plsize
+                  << " zero=" << range_zero_count
+                  << " near=" << range_near_count
+                  << " far=" << range_far_count
+                  << " accepted_range=" << accepted_range_count
+                  << std::endl;
     }
 
     void CloudConvert2::AuxAviaHandler(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr &msg)
@@ -133,7 +287,146 @@ namespace zjloc
             return;
         }
 
+        size_t zero_total = 0;
+        size_t refl60 = 0;
+        std::unordered_map<uint32_t, size_t> zero_reflectivity_hist;
+        for (int i = 0; i < plsize; ++i)
+        {
+            const auto &pt = msg->points[i];
+            if (pt.x == 0.0f && pt.y == 0.0f && pt.z == 0.0f)
+            {
+                ++zero_total;
+                const uint32_t reflectivity = static_cast<uint32_t>(pt.reflectivity);
+                if (reflectivity == 60U)
+                {
+                    ++refl60;
+                }
+                ++zero_reflectivity_hist[reflectivity];
+            }
+        }
+
+        std::cout << "[AUX-ZERO-REFL]"
+                  << " zero_total=" << zero_total
+                  << " refl60=" << refl60
+                  << " refl60_ratio="
+                  << (zero_total > 0 ? static_cast<double>(refl60) / static_cast<double>(zero_total) : 0.0)
+                  << " hist={";
+        bool first_hist_item = true;
+        for (const auto &[reflectivity, count] : zero_reflectivity_hist)
+        {
+            if (!first_hist_item)
+            {
+                std::cout << ",";
+            }
+            first_hist_item = false;
+            std::cout << reflectivity << ":" << count;
+        }
+        std::cout << "}" << std::endl;
+
+        std::unordered_map<RawXyzKey, RawDupInfo, RawXyzKeyHash> xyz_counts;
+        std::unordered_set<uint32_t> offset_counts;
+        std::unordered_set<RawXyzTimeKey, RawXyzTimeKeyHash> xyz_time_counts;
+        xyz_counts.reserve(plsize);
+        offset_counts.reserve(plsize);
+        xyz_time_counts.reserve(plsize);
+
+        for (int i = 0; i < plsize; ++i)
+        {
+            const auto &pt = msg->points[i];
+            const RawXyzKey xyz_key{FloatBits(pt.x), FloatBits(pt.y), FloatBits(pt.z)};
+
+            auto &info = xyz_counts[xyz_key];
+            if (info.count == 0)
+            {
+                info.x = pt.x;
+                info.y = pt.y;
+                info.z = pt.z;
+            }
+            ++info.count;
+            info.min_offset = std::min(info.min_offset, pt.offset_time);
+            info.max_offset = std::max(info.max_offset, pt.offset_time);
+            ++info.line_counts[static_cast<uint32_t>(pt.line)];
+
+            offset_counts.insert(pt.offset_time);
+            xyz_time_counts.insert(RawXyzTimeKey{xyz_key, pt.offset_time});
+        }
+
+        std::array<const RawDupInfo *, 5> top_raw_dup = {nullptr, nullptr, nullptr, nullptr, nullptr};
+        for (const auto &[_, info] : xyz_counts)
+        {
+            for (size_t rank = 0; rank < top_raw_dup.size(); ++rank)
+            {
+                if (top_raw_dup[rank] == nullptr || info.count > top_raw_dup[rank]->count)
+                {
+                    for (size_t move_rank = top_raw_dup.size() - 1; move_rank > rank; --move_rank)
+                    {
+                        top_raw_dup[move_rank] = top_raw_dup[move_rank - 1];
+                    }
+                    top_raw_dup[rank] = &info;
+                    break;
+                }
+            }
+        }
+
+        std::cout << "[AUX-RAW-DUP]"
+                  << " total=" << plsize
+                  << " unique_xyz=" << xyz_counts.size()
+                  << " unique_offset=" << offset_counts.size()
+                  << " unique_xyz_time=" << xyz_time_counts.size()
+                  << std::endl;
+        for (size_t rank = 0; rank < top_raw_dup.size(); ++rank)
+        {
+            const RawDupInfo *info = top_raw_dup[rank];
+            if (info == nullptr)
+            {
+                break;
+            }
+
+            std::vector<std::pair<uint32_t, size_t>> line_counts(info->line_counts.begin(), info->line_counts.end());
+            std::sort(line_counts.begin(), line_counts.end(),
+                      [](const auto &a, const auto &b)
+                      {
+                          return a.first < b.first;
+                      });
+
+            std::cout << "[AUX-RAW-DUP] TOP" << (rank + 1)
+                      << " xyz=(" << info->x << "," << info->y << "," << info->z << ")"
+                      << " repeat_count=" << info->count
+                      << " offset_min=" << info->min_offset
+                      << " offset_max=" << info->max_offset
+                      << " lines={";
+            for (size_t i = 0; i < line_counts.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    std::cout << ",";
+                }
+                std::cout << line_counts[i].first << ":" << line_counts[i].second;
+            }
+            std::cout << "}" << std::endl;
+        }
+
         static double tm_scale = 1e9;
+        // 时间跨度检测点云数量
+        uint32_t min_offset = msg->points[0].offset_time;
+        uint32_t max_offset = msg->points[0].offset_time;
+
+        for (int i = 1; i < plsize; ++i)
+        {
+            min_offset = std::min(min_offset, msg->points[i].offset_time);
+            max_offset = std::max(max_offset, msg->points[i].offset_time);
+        }
+
+        const uint32_t last_offset = msg->points[plsize - 1].offset_time;
+
+        std::cout << "[OFFSET] AUX"
+                << " points=" << plsize
+                << " min=" << min_offset / 1e6 << "ms"
+                << " last=" << last_offset / 1e6 << "ms"
+                << " max=" << max_offset / 1e6 << "ms"
+                << " last/max="
+                << static_cast<double>(last_offset) / static_cast<double>(max_offset)
+                << std::endl;
 
         double headertime = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
         timespan_ = msg->points[plsize - 1].offset_time / tm_scale;
@@ -145,18 +438,33 @@ namespace zjloc
         v_timestamp.resize(1);
         v_timestamp[0] = timespan_;
 
+        int nonfinite_count = 0;
+        int stride_count = 0;
+        int range_count = 0;
+        int tag_count = 0;
+        int accepted_count = 0;
+
         for (int i = 0; i < plsize; i++)
         {
             const auto &pt = msg->points[i];
 
             if (i % point_filter_num_ != 0)
+            {
+                ++stride_count;
                 continue;
+            }
             if (!(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)))
+            {
+                ++nonfinite_count;
                 continue;
+            }
 
             double range = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
             if (range > 250 * 250 || range < blind * blind)
+            {
+                ++range_count;
                 continue;
+            }
 
             if (/*(msg->points[i].line < N_SCANS) &&*/ ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
             {
@@ -174,8 +482,22 @@ namespace zjloc
                 point_temp.alpha_time = point_temp.relative_time / timespan_;
 
                 v_cloud[0].push_back(point_temp);
+                ++accepted_count;
+            }
+            else
+            {
+                ++tag_count;
             }
         }
+
+        std::cout << "[FILTER] AUX"
+                  << " total=" << plsize
+                  << " nonfinite=" << nonfinite_count
+                  << " stride=" << stride_count
+                  << " range=" << range_count
+                  << " tag=" << tag_count
+                  << " accepted=" << accepted_count
+                  << std::endl;
     }
 
     void CloudConvert2::Oust64Handler(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg)

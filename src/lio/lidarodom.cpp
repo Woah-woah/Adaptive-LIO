@@ -1956,7 +1956,8 @@ namespace zjloc
                          // 当前 aux 帧还有未来点，后面的 aux 帧时间只会更晚，等待下次。
                          break;
                     }
-                    
+
+                    // std::cout << "[MEASURE]" << " main=" << meas.lidar_.size() << " aux_after_crop=" << meas.aux_lidar_.size() << std::endl;
                     if (meas.aux_lidar_.size() < min_aux_points_)
                     {
                          meas.aux_lidar_.clear();

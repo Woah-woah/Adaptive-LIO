@@ -53,6 +53,26 @@ double gnorm = 1.0;
 
 #define DEBUG_FILE_DIR(name) (std::string(std::string(ROOT_DIR) + "Log/" + name))
 
+static size_t CountVoxelKeptPoints(const std::vector<point3D> &frame, double size_voxel)
+{
+    tsl::robin_map<voxel, bool> grid;
+    grid.reserve(std::max<size_t>(frame.size() / 4, 1));
+
+    voxel vox;
+    for (const auto &point : frame)
+    {
+        vox.x = static_cast<short>(point.point[0] / size_voxel);
+        vox.y = static_cast<short>(point.point[1] / size_voxel);
+        vox.z = static_cast<short>(point.point[2] / size_voxel);
+        if (grid.find(vox) == grid.end())
+        {
+            grid[vox] = true;
+        }
+    }
+
+    return grid.size();
+}
+
 inline rclcpp::Time get_ros_time(double timestamp)
 {
     int32_t sec = std::floor(timestamp);
@@ -681,7 +701,12 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg)
         thread_local std::mt19937_64 g;
         zjloc::common::Timer::Evaluate([&]()
                                        { std::shuffle(cloud_out.begin(), cloud_out.end(), g);
-            sub_sample_frame(cloud_out, sample_size); },
+            // 检查雷达点数
+            // const size_t filtered_points = cloud_out.size();
+            // std::cout << "[PRE-DS] MAIN" << " raw=" << msg->point_num << " filtered=" << filtered_points << std::endl;
+            sub_sample_frame(cloud_out, sample_size); 
+            // std::cout << "[POST-DS] MAIN" << " before=" << filtered_points << " after=" << cloud_out.size() << std::endl;
+            },
                                        "laser ds");
         lio->pushData(std::move(cloud_out), std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9 + t_out[i] - t_out[0], t_out[0]), false);
         // pair<本段数据的绝对起始时间,数据持续时长>
@@ -704,12 +729,23 @@ void aux_livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr m
     }
 
     auto &cloud_out = cloud_vec[0];
+    std::cout << "[AUX-VOXEL]"
+              << " raw=" << cloud_out.size()
+              << " 1mm=" << CountVoxelKeptPoints(cloud_out, 0.001)
+              << " 2mm=" << CountVoxelKeptPoints(cloud_out, 0.002)
+              << " 5mm=" << CountVoxelKeptPoints(cloud_out, 0.005)
+              << " 10mm=" << CountVoxelKeptPoints(cloud_out, 0.01)
+              << std::endl;
     double sample_size = lio->getIndex() < 20 ? 0.01 : 0.01;
     // double sample_size = 0.01;
     thread_local std::mt19937_64 g;
     zjloc::common::Timer::Evaluate([&]()
                                    { std::shuffle(cloud_out.begin(), cloud_out.end(), g);
+
+        // const size_t filtered_points = cloud_out.size();
+        // std::cout << "[PRE-DS] AUX" << " raw=" << msg->point_num << " filtered=" << filtered_points << std::endl;
         sub_sample_frame(cloud_out, sample_size);
+        // std::cout << "[POST-DS] AUX" << " before=" << filtered_points << " after=" << cloud_out.size() << std::endl;
         // Auxiliary soft synchronization uses a monotonic point cursor.
         // sub_sample_frame() is hash-map based, so restore timestamp order.
         std::sort(cloud_out.begin(), cloud_out.end(), [](const point3D &a, const point3D &b) {
